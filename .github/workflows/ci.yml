@@ -19,6 +19,16 @@ jobs:
       - run: pnpm run typecheck
       - run: pnpm run build
 
+  verification:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r verification/requirements.txt
+      - run: python3 verification/verify_invariants.py
+
   integration-ready:
     runs-on: ubuntu-latest
     services:
