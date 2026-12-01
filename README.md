@@ -4,7 +4,7 @@ A high-reliability, minimal LLM Gateway built with **Node.js, TypeScript, Expres
 
 Engineered from first principles with **zero-trust concurrency protection (TOCTOU prevention)** via **Two-Phase Pessimistic Reservation**, integer micro-USD financial correctness, and automatic provider fallback.
 
-**Quick facts:** Node.js 20+ · TypeScript · Express 5 · PostgreSQL + Drizzle · Vitest (11 tests, mock providers) · OpenAI-compatible API
+**Quick facts:** Node.js 20+ · TypeScript · Express 5 · PostgreSQL + Drizzle · Vitest (28 tests, mock providers) · OpenAI-compatible API
 **Case study:** [LLM Gateway — portfolio](https://anki.site/work/llm-gateway.html)
 
 ## Contents
@@ -194,9 +194,18 @@ pnpm start
 pnpm test
 ```
 
-Vitest runs against a real PostgreSQL database (`DATABASE_URL`) and forces `FALLBACK_MODE=mock` and `NODE_ENV=test` through `vitest.config.ts`, so the suite never calls Groq or Gemini and needs no API keys. The 11 tests cover missing/malformed/unknown keys, immediate budget exhaustion, the three-way TOCTOU race, fallback routing, usage accounting beyond the recent-log limit, model-aware reservation sizing, the orphaned-reservation sweeper, and the health/circuit state.
+Vitest runs against a real PostgreSQL database (`DATABASE_URL`) and forces `FALLBACK_MODE=mock` and `NODE_ENV=test` through `vitest.config.ts`, so the suite never calls Groq or Gemini and needs no API keys. 28 tests run in two files: 11 integration tests cover authentication, immediate budget exhaustion, the three-way TOCTOU race, fallback routing, usage accounting beyond the recent-log limit, model-aware reservation sizing, the orphaned-reservation sweeper, and the health/circuit state; 17 property-based tests (`fast-check`) encode past regressions — CORS allowlists, mock/live parity, pricing monotonicity and UTF-8 token bounds, circuit-breaker and abort propagation, reservation/reclaim interleavings, error envelopes, and cache eviction.
 
-The tests seed their own deterministic virtual keys. Run `pnpm db:push` once against the target database so the schema exists.
+The tests seed their own deterministic virtual keys. Run `pnpm db:push` once against the target database so the schema exists. CI runs typecheck, build, `db:push`, and the full suite against a PostgreSQL 18.6 service container on every push.
+
+Budget accounting, pricing bounds, and circuit-breaker transitions are also modeled as bounded transition systems in `verification/verify_invariants.py`: 6 invariants are proved after the fixes, and the 5 pre-fix counterexamples (stale reclaim vs. late settle, UTF-8 token underestimate, unknown-model under-reservation, HALF_OPEN herd, retry policy) are reproduced deliberately.
+
+```sh
+pip install -r verification/requirements.txt
+python3 verification/verify_invariants.py
+```
+
+CI runs this alongside the test suite and fails if an expected proof breaks.
 
 ---
 
