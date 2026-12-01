@@ -1,137 +1,62 @@
-import { db } from '../db/index.js';
-import {
-  virtualKeys,
-  usageLogs,
-  inFlightReservations,
-  type NewUsageLog,
-} from '../db/schema.js';
+import { db, pool } from '../db/index.js';
+import { virtualKeys, usageLogs, type NewUsageLog } from '../db/schema.js';
 import { hashKey } from '../utils/crypto.js';
 import { eq, sql } from 'drizzle-orm';
 
 export class GatewayError extends Error {
-  constructor(
-    public readonly statusCode: number,
-    public readonly payload: Record<string, unknown>
-  ) {
+  constructor(public readonly statusCode: number, public readonly payload: Record<string, unknown>) {
     super((payload.error as { message?: string })?.message || 'Gateway Error');
     this.name = 'GatewayError';
   }
 }
 
 export class UnauthorizedError extends GatewayError {
-  constructor(message: string = 'Invalid or inactive API key') {
-    super(401, {
-      error: {
-        code: 'unauthorized',
-        message,
-      },
-    });
+  constructor(message = 'Invalid or inactive API key') {
+    super(401, { error: { code: 'unauthorized', message } });
   }
 }
 
 export class BudgetExceededError extends GatewayError {
-  constructor(details: {
-    budgetLimitMicroUsd: number;
-    spentMicroUsd: number;
-    reservedMicroUsd: number;
-    requiredReservationMicroUsd: number;
-  }) {
+  constructor(d: { budgetLimitMicroUsd: number; spentMicroUsd: number; reservedMicroUsd: number; requiredReservationMicroUsd: number }) {
     super(402, {
       error: {
         code: 'budget_exceeded',
         message: 'Key budget exhausted or insufficient available balance for worst-case request cost.',
-        budget_limit_micro_usd: details.budgetLimitMicroUsd,
-        spent_micro_usd: details.spentMicroUsd,
-        reserved_micro_usd: details.reservedMicroUsd,
-        required_reservation_micro_usd: details.requiredReservationMicroUsd,
+        budget_limit_micro_usd: d.budgetLimitMicroUsd,
+        spent_micro_usd: d.spentMicroUsd,
+        reserved_micro_usd: d.reservedMicroUsd,
+        required_reservation_micro_usd: d.requiredReservationMicroUsd,
       },
     });
   }
 }
 
-export interface ReservationResult {
-  reservationId: string;
-  keyId: string;
-  keyName: string;
-  keyPrefix: string;
-  reservedMicroUsd: number;
+export interface ReservationResult { reservationId: string; keyId: string; keyName: string; keyPrefix: string; reservedMicroUsd: number }
+
+const RESERVE_SQL = `WITH locked AS (SELECT id, name, key_prefix, budget_limit_micro_usd, spent_micro_usd, reserved_micro_usd, is_active FROM virtual_keys WHERE key_hash = $1 FOR UPDATE), upd AS (UPDATE virtual_keys vk SET reserved_micro_usd = vk.reserved_micro_usd + $2 FROM locked l WHERE vk.id = l.id AND l.is_active = true AND vk.spent_micro_usd + vk.reserved_micro_usd + $2 <= vk.budget_limit_micro_usd RETURNING vk.id), ins AS (INSERT INTO in_flight_reservations (key_id, amount_micro_usd, expires_at) SELECT id, $2, $3 FROM upd RETURNING id) SELECT l.*, (SELECT id FROM ins) AS reservation_id FROM locked l`;
+
+const SETTLE_SQL = `WITH del AS (DELETE FROM in_flight_reservations WHERE id = $1::uuid AND key_id = $2 RETURNING amount_micro_usd), upd AS (UPDATE virtual_keys SET reserved_micro_usd = GREATEST(0, reserved_micro_usd - COALESCE((SELECT amount_micro_usd FROM del), CASE WHEN $1::uuid IS NULL THEN $3::bigint ELSE 0 END)), spent_micro_usd = spent_micro_usd + $4 WHERE id = $2) INSERT INTO usage_logs (key_id, request_id, requested_model, actual_model, provider_used, fallback_triggered, fallback_reason, prompt_tokens, completion_tokens, cost_micro_usd, latency_ms, status_code) VALUES ($2, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`;
+
+const RELEASE_SQL = `WITH del AS (DELETE FROM in_flight_reservations WHERE id = $1::uuid AND key_id = $2 RETURNING amount_micro_usd) UPDATE virtual_keys SET reserved_micro_usd = GREATEST(0, reserved_micro_usd - COALESCE((SELECT amount_micro_usd FROM del), CASE WHEN $1::uuid IS NULL THEN $3::bigint ELSE 0 END)) WHERE id = $2`;
+
+const RECLAIM_SQL = `WITH reclaimed AS (DELETE FROM in_flight_reservations WHERE expires_at <= $1 RETURNING key_id, amount_micro_usd), agg AS (SELECT key_id, COUNT(*)::int AS cnt, SUM(amount_micro_usd)::bigint AS total FROM reclaimed GROUP BY key_id), upd AS (UPDATE virtual_keys vk SET reserved_micro_usd = GREATEST(0, vk.reserved_micro_usd - agg.total) FROM agg WHERE vk.id = agg.key_id RETURNING agg.cnt, agg.total) SELECT COALESCE(SUM(cnt), 0)::int AS reclaimed_count, COALESCE(SUM(total), 0)::bigint AS restored_micro_usd FROM upd`;
+
+export async function authenticateAndReserve(rawKey: string, estimatedCostMicroUsd: number, ttlSeconds = 60): Promise<ReservationResult> {
+  const amount = Math.max(0, Math.trunc(estimatedCostMicroUsd));
+  const { rows } = await pool.query(RESERVE_SQL, [hashKey(rawKey), amount, new Date(Date.now() + ttlSeconds * 1000)]);
+  const row = rows[0];
+  if (!row || !row.is_active) throw new UnauthorizedError();
+  if (!row.reservation_id) {
+    throw new BudgetExceededError({
+      budgetLimitMicroUsd: Number(row.budget_limit_micro_usd),
+      spentMicroUsd: Number(row.spent_micro_usd),
+      reservedMicroUsd: Number(row.reserved_micro_usd),
+      requiredReservationMicroUsd: amount,
+    });
+  }
+  return { reservationId: row.reservation_id, keyId: row.id, keyName: row.name, keyPrefix: row.key_prefix, reservedMicroUsd: amount };
 }
 
-/**
- * Phase 1 of Two-Phase Commit: Authenticate key & Pessimistically Reserve budget.
- * Holds a short-lived row-level lock (SELECT ... FOR UPDATE) to eliminate race conditions (TOCTOU).
- * Records an in-flight reservation with an expiration TTL for automated crash recovery.
- * The transaction commits IMMEDIATELY after updating reserved_micro_usd.
- * NEVER holds the transaction while making external LLM calls.
- */
-export async function authenticateAndReserve(
-  rawKey: string,
-  estimatedCostMicroUsd: number,
-  ttlSeconds: number = 60
-): Promise<ReservationResult> {
-  const keyHash = hashKey(rawKey);
-
-  return await db.transaction(async (tx) => {
-    // Row-level lock on the specific virtual key
-    const rows = await tx
-      .select()
-      .from(virtualKeys)
-      .where(eq(virtualKeys.keyHash, keyHash))
-      .for('update');
-
-    const key = rows[0];
-
-    if (!key || !key.isActive) {
-      throw new UnauthorizedError();
-    }
-
-    const currentSpent = Number(key.spentMicroUsd);
-    const currentReserved = Number(key.reservedMicroUsd);
-    const budgetLimit = Number(key.budgetLimitMicroUsd);
-
-    if (currentSpent + currentReserved + estimatedCostMicroUsd > budgetLimit) {
-      throw new BudgetExceededError({
-        budgetLimitMicroUsd: budgetLimit,
-        spentMicroUsd: currentSpent,
-        reservedMicroUsd: currentReserved,
-        requiredReservationMicroUsd: estimatedCostMicroUsd,
-      });
-    }
-
-    // Atomically increment the reservation
-    await tx
-      .update(virtualKeys)
-      .set({
-        reservedMicroUsd: sql`${virtualKeys.reservedMicroUsd} + ${estimatedCostMicroUsd}`,
-      })
-      .where(eq(virtualKeys.id, key.id));
-
-    // Record in-flight reservation with TTL for crash safety
-    const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
-    const [reservationRow] = await tx
-      .insert(inFlightReservations)
-      .values({
-        keyId: key.id,
-        amountMicroUsd: estimatedCostMicroUsd,
-        expiresAt,
-      })
-      .returning({ id: inFlightReservations.id });
-
-    return {
-      reservationId: reservationRow.id,
-      keyId: key.id,
-      keyName: key.name,
-      keyPrefix: key.keyPrefix,
-      reservedMicroUsd: estimatedCostMicroUsd,
-    };
-  });
-}
-
-/**
- * Phase 2 of Two-Phase Commit: Settle Reservation.
- * Deducts in-flight reservation, deletes in-flight tracking row, increments settled spend
- * with actual cost, and writes the usage log in a single ACID transaction.
- */
 export async function settleReservation(
   keyId: string,
   reservedMicroUsd: number,
@@ -139,144 +64,47 @@ export async function settleReservation(
   logEntry: Omit<NewUsageLog, 'id' | 'keyId' | 'createdAt'>,
   reservationId?: string
 ): Promise<void> {
-  await db.transaction(async (tx) => {
-    await tx
-      .update(virtualKeys)
-      .set({
-        reservedMicroUsd: sql`GREATEST(0, ${virtualKeys.reservedMicroUsd} - ${reservedMicroUsd})`,
-        spentMicroUsd: sql`${virtualKeys.spentMicroUsd} + ${actualCostMicroUsd}`,
-      })
-      .where(eq(virtualKeys.id, keyId));
-
-    if (reservationId) {
-      await tx
-        .delete(inFlightReservations)
-        .where(eq(inFlightReservations.id, reservationId));
-    }
-
-    await tx.insert(usageLogs).values({
-      keyId,
-      ...logEntry,
-    });
-  });
+  const actual = Math.max(0, Math.trunc(actualCostMicroUsd));
+  await pool.query(SETTLE_SQL, [
+    reservationId ?? null, keyId, Math.max(0, Math.trunc(reservedMicroUsd)), actual,
+    logEntry.requestId ?? null, logEntry.requestedModel, logEntry.actualModel, logEntry.providerUsed,
+    logEntry.fallbackTriggered ?? false, logEntry.fallbackReason ?? null, logEntry.promptTokens,
+    logEntry.completionTokens, actual, logEntry.latencyMs, logEntry.statusCode,
+  ]);
 }
 
-/**
- * Phase 2 Rollback: Release Reservation on Unrecoverable Error or Client Disconnect.
- * Decrements the in-flight reservation back to 0 and clears tracking row without billing the user.
- */
-export async function releaseReservation(
-  keyId: string,
-  reservedMicroUsd: number,
-  reservationId?: string
-): Promise<void> {
-  await db.transaction(async (tx) => {
-    await tx
-      .update(virtualKeys)
-      .set({
-        reservedMicroUsd: sql`GREATEST(0, ${virtualKeys.reservedMicroUsd} - ${reservedMicroUsd})`,
-      })
-      .where(eq(virtualKeys.id, keyId));
-
-    if (reservationId) {
-      await tx
-        .delete(inFlightReservations)
-        .where(eq(inFlightReservations.id, reservationId));
-    }
-  });
+export async function releaseReservation(keyId: string, reservedMicroUsd: number, reservationId?: string): Promise<void> {
+  await pool.query(RELEASE_SQL, [reservationId ?? null, keyId, Math.max(0, Math.trunc(reservedMicroUsd))]);
 }
 
-/**
- * Sweeps and reclaims orphaned/stale reservations that expired (e.g. from an ungraceful server crash).
- * Restores locked reserved_micro_usd balances on virtual keys.
- */
 export async function reclaimStaleReservations(): Promise<{ reclaimedCount: number; restoredMicroUsd: number }> {
-  const now = new Date();
-
-  return await db.transaction(async (tx) => {
-    const expired = await tx
-      .select()
-      .from(inFlightReservations)
-      .where(sql`${inFlightReservations.expiresAt} <= ${now}`)
-      .for('update');
-
-    if (expired.length === 0) {
-      return { reclaimedCount: 0, restoredMicroUsd: 0 };
-    }
-
-    let restoredMicroUsd = 0;
-    for (const res of expired) {
-      await tx
-        .update(virtualKeys)
-        .set({
-          reservedMicroUsd: sql`GREATEST(0, ${virtualKeys.reservedMicroUsd} - ${res.amountMicroUsd})`,
-        })
-        .where(eq(virtualKeys.id, res.keyId));
-      restoredMicroUsd += res.amountMicroUsd;
-    }
-
-    const expiredIds = expired.map((e) => e.id);
-    await tx
-      .delete(inFlightReservations)
-      .where(sql`${inFlightReservations.id} IN ${expiredIds}`);
-
-    return { reclaimedCount: expired.length, restoredMicroUsd };
-  });
+  const { rows } = await pool.query(RECLAIM_SQL, [new Date()]);
+  return { reclaimedCount: Number(rows[0]?.reclaimed_count ?? 0), restoredMicroUsd: Number(rows[0]?.restored_micro_usd ?? 0) };
 }
 
-/**
- * Helper to fetch accurate usage statistics for a key.
- * Queries SQL aggregation for true total count and fallback count across all history.
- */
-export async function getKeyUsage(rawKeyOrHash: string, isRaw: boolean = true) {
+export async function getKeyUsage(rawKeyOrHash: string, isRaw = true) {
   const keyHash = isRaw ? hashKey(rawKeyOrHash) : rawKeyOrHash;
+  const [key] = await db.select().from(virtualKeys).where(eq(virtualKeys.keyHash, keyHash)).limit(1);
+  if (!key || !key.isActive) throw new UnauthorizedError();
 
-  const [key] = await db
-    .select()
-    .from(virtualKeys)
-    .where(eq(virtualKeys.keyHash, keyHash))
-    .limit(1);
+  const [[agg], logs] = await Promise.all([
+    db.select({ total: sql<number>`count(*)::int`, fallbacks: sql<number>`count(*) filter (where ${usageLogs.fallbackTriggered} = true)::int` }).from(usageLogs).where(eq(usageLogs.keyId, key.id)),
+    db.select().from(usageLogs).where(eq(usageLogs.keyId, key.id)).orderBy(sql`${usageLogs.createdAt} DESC`).limit(20),
+  ]);
 
-  if (!key || !key.isActive) {
-    throw new UnauthorizedError();
-  }
-
-  // True SQL aggregates across entire history
-  const [aggregates] = await db
-    .select({
-      totalRequests: sql<number>`count(*)::int`,
-      fallbackCount: sql<number>`count(*) filter (where ${usageLogs.fallbackTriggered} = true)::int`,
-    })
-    .from(usageLogs)
-    .where(eq(usageLogs.keyId, key.id));
-
-  // Recent 20 logs for audit inspection
-  const logs = await db
-    .select()
-    .from(usageLogs)
-    .where(eq(usageLogs.keyId, key.id))
-    .orderBy(sql`${usageLogs.createdAt} DESC`)
-    .limit(20);
-
-  const spentMicroUsd = Number(key.spentMicroUsd);
-  const reservedMicroUsd = Number(key.reservedMicroUsd);
-  const budgetLimitMicroUsd = Number(key.budgetLimitMicroUsd);
-  const remainingMicroUsd = Math.max(0, budgetLimitMicroUsd - spentMicroUsd - reservedMicroUsd);
-  const spendUsdFormatted = `$${(spentMicroUsd / 1_000_000).toFixed(6)}`;
-
-  const totalRequests = Number(aggregates?.totalRequests ?? 0);
-  const fallbackCount = Number(aggregates?.fallbackCount ?? 0);
-
+  const spent = Number(key.spentMicroUsd);
+  const reserved = Number(key.reservedMicroUsd);
+  const limit = Number(key.budgetLimitMicroUsd);
   return {
     key_name: key.name,
     key_prefix: key.keyPrefix,
-    budget_limit_micro_usd: budgetLimitMicroUsd,
-    spent_micro_usd: spentMicroUsd,
-    reserved_micro_usd: reservedMicroUsd,
-    remaining_micro_usd: remainingMicroUsd,
-    spend_usd_formatted: spendUsdFormatted,
-    total_requests: totalRequests,
-    fallback_count: fallbackCount,
+    budget_limit_micro_usd: limit,
+    spent_micro_usd: spent,
+    reserved_micro_usd: reserved,
+    remaining_micro_usd: Math.max(0, limit - spent - reserved),
+    spend_usd_formatted: `$${(spent / 1_000_000).toFixed(6)}`,
+    total_requests: Number(agg?.total ?? 0),
+    fallback_count: Number(agg?.fallbacks ?? 0),
     recent_logs: logs,
   };
 }

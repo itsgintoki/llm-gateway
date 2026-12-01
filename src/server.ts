@@ -1,50 +1,29 @@
 import { app } from './app.js';
-import { env } from './config/env.js';
-import { pool } from './db/index.js';
+import { env, pool } from './db/index.js';
 import { reclaimStaleReservations } from './services/budget.service.js';
 
-const server = app.listen(env.PORT, async () => {
-  console.log(`=========================================`);
-  console.log(`  LLM Gateway listening on port ${env.PORT}`);
-  console.log(`  Environment: ${env.NODE_ENV}`);
-  console.log(`  Fallback Mode: ${env.FALLBACK_MODE}`);
-  console.log(`=========================================`);
-
-  // Recover any orphaned reservations from prior crashes
+async function sweep(label: string) {
   try {
     const { reclaimedCount, restoredMicroUsd } = await reclaimStaleReservations();
-    if (reclaimedCount > 0) {
-      console.log(`[RECOVERY] Cleaned up ${reclaimedCount} stale reservations. Restored ${restoredMicroUsd} µUSD.`);
-    }
+    if (reclaimedCount > 0) console.log(`[${label}] Reclaimed ${reclaimedCount} stale reservations, restored ${restoredMicroUsd} µUSD.`);
   } catch (err) {
-    console.error('Initial stale reservation sweep failed:', err);
+    console.error(`${label} reservation sweep failed:`, err);
   }
+}
+
+const server = app.listen(env.PORT, () => {
+  console.log(`LLM Gateway listening on port ${env.PORT} (${env.NODE_ENV}, fallback=${env.FALLBACK_MODE})`);
+  void sweep('RECOVERY');
 });
 
-// Periodic sweeper to reclaim orphaned reservations (every 30s)
-const sweeperInterval = setInterval(async () => {
-  try {
-    const { reclaimedCount, restoredMicroUsd } = await reclaimStaleReservations();
-    if (reclaimedCount > 0) {
-      console.log(`[SWEEPER] Reclaimed ${reclaimedCount} expired reservations, restored ${restoredMicroUsd} µUSD.`);
-    }
-  } catch (err) {
-    console.error('Periodic reservation sweeper error:', err);
-  }
-}, 30_000);
+const sweeperInterval = setInterval(() => void sweep('SWEEPER'), 30_000);
 
-async function gracefulShutdown(signal: string) {
-  console.log(`Received ${signal}. Gracefully closing HTTP server and PostgreSQL pool...`);
+function gracefulShutdown(signal: string) {
+  console.log(`Received ${signal}. Shutting down...`);
   clearInterval(sweeperInterval);
   server.close(async () => {
-    try {
-      await pool.end();
-      console.log('Database connections drained. Exiting cleanly.');
-      process.exit(0);
-    } catch (err) {
-      console.error('Error during database teardown:', err);
-      process.exit(1);
-    }
+    try { await pool.end(); process.exit(0); }
+    catch (err) { console.error('Database teardown error:', err); process.exit(1); }
   });
 }
 

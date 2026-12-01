@@ -1,451 +1,172 @@
-import { env } from '../config/env.js';
-import {
-  PRIMARY_MODEL,
-  FALLBACK_MODEL,
-  calculateActualCostMicroUsd,
-} from '../config/pricing.js';
+import { env } from '../db/index.js';
+import { PRIMARY_MODEL, FALLBACK_MODEL, estimateInputTokens, calculateActualCostMicroUsd } from '../config/pricing.js';
 
-export interface ChatMessage {
-  role: 'system' | 'user' | 'assistant';
-  content: string;
-}
-
-export interface ChatCompletionRequest {
-  model?: string;
-  messages: ChatMessage[];
-  max_tokens?: number;
-  temperature?: number;
-  stream?: false;
-}
-
-export interface GatewayMetadata {
-  provider_used: 'groq' | 'gemini-fallback';
-  fallback_triggered: boolean;
-  cost_micro_usd: number;
-  latency_ms: number;
-}
-
+export interface ChatMessage { role: 'system' | 'user' | 'assistant'; content: string }
+export interface ChatCompletionRequest { model?: string; messages: ChatMessage[]; max_tokens?: number; temperature?: number; stream?: false }
+export interface GatewayMetadata { provider_used: 'groq' | 'gemini-fallback'; fallback_triggered: boolean; cost_micro_usd: number; latency_ms: number }
 export interface ProviderChatResponse {
-  id: string;
-  object: string;
-  created: number;
-  model: string;
-  choices: Array<{
-    index: number;
-    message: {
-      role: string;
-      content: string;
-    };
-    finish_reason: string;
-  }>;
-  usage: {
-    prompt_tokens: number;
-    completion_tokens: number;
-    total_tokens: number;
-  };
+  id: string; object: string; created: number; model: string;
+  choices: Array<{ index: number; message: { role: string; content: string }; finish_reason: string }>;
+  usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
   x_gateway: GatewayMetadata;
 }
 
 export class UpstreamProviderError extends Error {
-  constructor(
-    public readonly statusCode: number,
-    public readonly provider: string,
-    message: string,
-    public readonly isTransient: boolean = false
-  ) {
+  constructor(public readonly statusCode: number, public readonly provider: string, message: string, public readonly isTransient = false) {
     super(`[${provider}] HTTP ${statusCode}: ${message}`);
     this.name = 'UpstreamProviderError';
   }
 }
 
-export interface CircuitBreakerState {
-  failures: number;
-  state: 'CLOSED' | 'OPEN' | 'HALF_OPEN';
-  nextAttemptTime: number;
-}
+export interface CircuitBreakerState { failures: number; state: 'CLOSED' | 'OPEN' | 'HALF_OPEN'; nextAttemptTime: number }
 
-const CIRCUIT_CONFIG = {
-  FAILURE_THRESHOLD: 3, // Trip after 3 consecutive transient failures
-  RESET_TIMEOUT_MS: 30_000, // Cooldown 30s before probing
-};
+const cb: CircuitBreakerState & { halfOpenInFlight: boolean } = { failures: 0, state: 'CLOSED', nextAttemptTime: 0, halfOpenInFlight: false };
 
-const circuitBreaker: CircuitBreakerState = {
-  failures: 0,
-  state: 'CLOSED',
-  nextAttemptTime: 0,
-};
+export const getCircuitBreakerStatus = (): Readonly<CircuitBreakerState> => ({
+  failures: cb.failures,
+  state: cb.state === 'OPEN' && Date.now() >= cb.nextAttemptTime ? 'HALF_OPEN' : cb.state,
+  nextAttemptTime: cb.nextAttemptTime,
+});
 
-export function getCircuitBreakerStatus(): Readonly<CircuitBreakerState> {
-  if (circuitBreaker.state === 'OPEN' && Date.now() >= circuitBreaker.nextAttemptTime) {
-    circuitBreaker.state = 'HALF_OPEN';
+export const resetCircuitBreaker = (): void => { cb.failures = 0; cb.state = 'CLOSED'; cb.nextAttemptTime = 0; cb.halfOpenInFlight = false; };
+
+function tryAcquirePrimary(simFail: boolean): 'ALLOW' | 'PROBE' | 'OPEN' {
+  if (simFail || cb.state === 'CLOSED') return 'ALLOW';
+  if (cb.state === 'OPEN') {
+    if (Date.now() < cb.nextAttemptTime) return 'OPEN';
+    cb.state = 'HALF_OPEN';
+    cb.halfOpenInFlight = true;
+    return 'PROBE';
   }
-  return { ...circuitBreaker };
+  if (cb.halfOpenInFlight) return 'OPEN';
+  cb.halfOpenInFlight = true;
+  return 'PROBE';
 }
 
-export function resetCircuitBreaker(): void {
-  circuitBreaker.failures = 0;
-  circuitBreaker.state = 'CLOSED';
-  circuitBreaker.nextAttemptTime = 0;
+const isTransientStatus = (s: number) => s === 429 || s === 500 || s === 502 || s === 503 || s === 504;
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((r) => setTimeout(r, ms));
+  if (signal.aborted) return Promise.reject(new UpstreamProviderError(499, 'client', 'Client closed request before completion', false));
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(t); reject(new UpstreamProviderError(499, 'client', 'Client closed request before completion', false)); };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
-function recordPrimarySuccess(): void {
-  circuitBreaker.failures = 0;
-  circuitBreaker.state = 'CLOSED';
-}
+async function callProvider(isPrimary: boolean, payload: ChatCompletionRequest, simFail: boolean, clientSignal?: AbortSignal): Promise<ProviderChatResponse> {
+  if (isPrimary && simFail) throw new UpstreamProviderError(503, 'groq', 'Simulated primary failure via x-simulate-primary-failure header', true);
+  if (clientSignal?.aborted) throw new UpstreamProviderError(499, 'client', 'Client closed request before completion', false);
 
-function recordPrimaryFailure(): void {
-  circuitBreaker.failures += 1;
-  if (circuitBreaker.failures >= CIRCUIT_CONFIG.FAILURE_THRESHOLD || circuitBreaker.state === 'HALF_OPEN') {
-    circuitBreaker.state = 'OPEN';
-    circuitBreaker.nextAttemptTime = Date.now() + CIRCUIT_CONFIG.RESET_TIMEOUT_MS;
-  }
-}
+  const isMock = isPrimary
+    ? env.FALLBACK_MODE === 'mock' || !env.GROQ_API_KEY || env.GROQ_API_KEY === 'mock_groq_key' || !env.GROQ_API_KEY.startsWith('gsk_') || env.NODE_ENV === 'test'
+    : env.FALLBACK_MODE === 'mock' || !env.GEMINI_API_KEY || env.GEMINI_API_KEY === 'mock_gemini_key' || env.NODE_ENV === 'test';
+  const model = isPrimary ? payload.model || PRIMARY_MODEL : FALLBACK_MODEL;
+  const providerUsed: 'groq' | 'gemini-fallback' = isPrimary ? 'groq' : 'gemini-fallback';
 
-/**
- * Checks if an HTTP status code or error is transient and eligible for retry.
- */
-function isTransientError(status: number): boolean {
-  return [429, 500, 502, 503, 504].includes(status);
-}
-
-/**
- * Executes a call to the Primary Provider (Groq) with 8s timeout and client abort support.
- */
-async function callPrimaryProvider(
-  payload: ChatCompletionRequest,
-  simulateFailure: boolean,
-  clientSignal?: AbortSignal
-): Promise<ProviderChatResponse> {
-  if (simulateFailure) {
-    throw new UpstreamProviderError(
-      503,
-      'groq',
-      'Simulated primary failure via x-simulate-primary-failure header',
-      true
-    );
-  }
-
-  // Deterministic mock handling for test suites or when mock mode is enabled
-  const isMockMode =
-    env.FALLBACK_MODE === 'mock' ||
-    !env.GROQ_API_KEY ||
-    env.GROQ_API_KEY === 'mock_groq_key' ||
-    !env.GROQ_API_KEY.startsWith('gsk_') ||
-    env.NODE_ENV === 'test';
-
-  if (isMockMode) {
-    if (clientSignal?.aborted) {
-      throw new UpstreamProviderError(499, 'client', 'Client closed request before completion', false);
-    }
-
-    // Simulate realistic 50ms provider network latency
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const promptTokens = Math.max(10, Math.ceil(JSON.stringify(payload.messages).length / 3));
-    const completionTokens = Math.min(payload.max_tokens ?? 512, 24);
-
+  if (isMock) {
+    if (isPrimary) await sleepWithAbort(50, clientSignal);
+    const promptTokens = Math.max(10, estimateInputTokens(payload.messages) - 20);
+    const completionTokens = Math.min(payload.max_tokens ?? 512, isPrimary ? 24 : 18);
+    const now = Date.now();
     return {
-      id: `chatcmpl-groq-${Date.now()}`,
-      object: 'chat.completion',
-      created: Math.floor(Date.now() / 1000),
-      model: payload.model || PRIMARY_MODEL,
-      choices: [
-        {
-          index: 0,
-          message: {
-            role: 'assistant',
-            content: 'Hello! I am Qwen served via Groq.',
-          },
-          finish_reason: 'stop',
-        },
-      ],
-      usage: {
-        prompt_tokens: promptTokens,
-        completion_tokens: completionTokens,
-        total_tokens: promptTokens + completionTokens,
-      },
-      x_gateway: {
-        provider_used: 'groq',
-        fallback_triggered: false,
-        cost_micro_usd: 0, // Calculated after return
-        latency_ms: 0,
-      },
+      id: `chatcmpl-${isPrimary ? 'groq' : 'gemini'}-${now}`, object: 'chat.completion', created: Math.floor(now / 1000), model,
+      choices: [{ index: 0, message: { role: 'assistant', content: isPrimary ? 'Hello! I am Qwen served via Groq.' : 'Hello! This is a fallback response from Gemini 3.1 Flash Lite.' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens },
+      x_gateway: { provider_used: providerUsed, fallback_triggered: !isPrimary, cost_micro_usd: 0, latency_ms: 0 },
     };
   }
 
-  const endpoint = 'https://api.groq.com/openai/v1/chat/completions';
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 8000);
-  const combinedSignal = clientSignal
-    ? AbortSignal.any([controller.signal, clientSignal])
-    : controller.signal;
+  const timeoutMs = isPrimary ? 8000 : 10000;
+  const endpoint = isPrimary ? 'https://api.groq.com/openai/v1/chat/completions' : 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
+  const apiKey = isPrimary ? env.GROQ_API_KEY : env.GEMINI_API_KEY;
+  const provider = isPrimary ? 'groq' : 'gemini';
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+  const signal = clientSignal ? AbortSignal.any([ctrl.signal, clientSignal]) : ctrl.signal;
 
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${env.GROQ_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model: payload.model || PRIMARY_MODEL,
-        messages: payload.messages,
-        max_tokens: payload.max_tokens ?? 512,
-        temperature: payload.temperature ?? 0.7,
-        stream: false,
-      }),
-      signal: combinedSignal,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ model, messages: payload.messages, max_tokens: payload.max_tokens ?? 512, temperature: payload.temperature ?? 0.7, stream: false }),
+      signal,
     });
-
-    clearTimeout(timeoutId);
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new UpstreamProviderError(
-        res.status,
-        'groq',
-        errText || res.statusText,
-        isTransientError(res.status)
-      );
-    }
-
+    clearTimeout(tid);
+    if (!res.ok) throw new UpstreamProviderError(res.status, provider, (await res.text().catch(() => '')) || res.statusText, isTransientStatus(res.status));
     const data = (await res.json()) as Omit<ProviderChatResponse, 'x_gateway'>;
-    return {
-      ...data,
-      x_gateway: {
-        provider_used: 'groq',
-        fallback_triggered: false,
-        cost_micro_usd: 0,
-        latency_ms: 0,
-      },
-    };
+    return { ...data, x_gateway: { provider_used: providerUsed, fallback_triggered: !isPrimary, cost_micro_usd: 0, latency_ms: 0 } };
   } catch (err: unknown) {
-    clearTimeout(timeoutId);
-    if (err instanceof UpstreamProviderError) {
-      throw err;
-    }
-    if (clientSignal?.aborted) {
-      throw new UpstreamProviderError(499, 'client', 'Client closed request before completion', false);
-    }
+    clearTimeout(tid);
+    if (err instanceof UpstreamProviderError) throw err;
+    if (clientSignal?.aborted) throw new UpstreamProviderError(499, 'client', 'Client closed request before completion', false);
     const isTimeout = (err as Error).name === 'AbortError';
-    throw new UpstreamProviderError(
-      isTimeout ? 504 : 502,
-      'groq',
-      isTimeout ? 'Request timed out after 8000ms' : (err as Error).message,
-      true
-    );
+    throw new UpstreamProviderError(isTimeout ? 504 : 502, provider, isTimeout ? `${isPrimary ? 'Request' : 'Fallback request'} timed out after ${timeoutMs}ms` : (err as Error).message, true);
   }
 }
 
-/**
- * Executes a call to the Fallback Provider (Gemini OpenAI-compatible endpoint) with 10s timeout.
- */
-async function callFallbackProvider(
-  payload: ChatCompletionRequest,
-  clientSignal?: AbortSignal
-): Promise<ProviderChatResponse> {
-  const isMockMode =
-    env.FALLBACK_MODE === 'mock' ||
-    !env.GEMINI_API_KEY ||
-    env.GEMINI_API_KEY === 'mock_gemini_key' ||
-    env.NODE_ENV === 'test';
-
-  if (isMockMode) {
-    if (clientSignal?.aborted) {
-      throw new UpstreamProviderError(499, 'client', 'Client closed request before completion', false);
-    }
-
-    const promptTokens = Math.max(10, Math.ceil(JSON.stringify(payload.messages).length / 3));
-    const completionTokens = Math.min(payload.max_tokens ?? 512, 18);
-
-    return {
-      id: `chatcmpl-gemini-${Date.now()}`,
-      object: 'chat.completion',
-      created: Math.floor(Date.now() / 1000),
-      model: FALLBACK_MODEL,
-      choices: [
-        {
-          index: 0,
-          message: {
-            role: 'assistant',
-            content: 'Hello! This is a fallback response from Gemini 3.1 Flash Lite.',
-          },
-          finish_reason: 'stop',
-        },
-      ],
-      usage: {
-        prompt_tokens: promptTokens,
-        completion_tokens: completionTokens,
-        total_tokens: promptTokens + completionTokens,
-      },
-      x_gateway: {
-        provider_used: 'gemini-fallback',
-        fallback_triggered: true,
-        cost_micro_usd: 0,
-        latency_ms: 0,
-      },
-    };
-  }
-
-  const endpoint = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10000);
-  const combinedSignal = clientSignal
-    ? AbortSignal.any([controller.signal, clientSignal])
-    : controller.signal;
-
-  try {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${env.GEMINI_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model: FALLBACK_MODEL,
-        messages: payload.messages,
-        max_tokens: payload.max_tokens ?? 512,
-        temperature: payload.temperature ?? 0.7,
-        stream: false,
-      }),
-      signal: combinedSignal,
-    });
-
-    clearTimeout(timeoutId);
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new UpstreamProviderError(
-        res.status,
-        'gemini',
-        errText || res.statusText,
-        isTransientError(res.status)
-      );
-    }
-
-    const data = (await res.json()) as Omit<ProviderChatResponse, 'x_gateway'>;
-    return {
-      ...data,
-      x_gateway: {
-        provider_used: 'gemini-fallback',
-        fallback_triggered: true,
-        cost_micro_usd: 0,
-        latency_ms: 0,
-      },
-    };
-  } catch (err: unknown) {
-    clearTimeout(timeoutId);
-    if (err instanceof UpstreamProviderError) {
-      throw err;
-    }
-    if (clientSignal?.aborted) {
-      throw new UpstreamProviderError(499, 'client', 'Client closed request before completion', false);
-    }
-    const isTimeout = (err as Error).name === 'AbortError';
-    throw new UpstreamProviderError(
-      isTimeout ? 504 : 502,
-      'gemini',
-      isTimeout ? 'Fallback request timed out after 10000ms' : (err as Error).message,
-      true
-    );
-  }
-}
-
-/**
- * Main LLM Orchestrator with Circuit Breaker and Client Abort Propagation:
- * 1. Check Circuit Breaker for Primary. If OPEN, fast-fail directly to Fallback.
- * 2. Attempt Primary (Groq) with 8s timeout.
- * 3. If transient error (429, 5xx, timeout), wait 250ms and retry Primary once.
- *    (Fail immediately on non-transient 400/422).
- * 4. If retry fails, record failure on Circuit Breaker and route to Fallback (Gemini) with 10s timeout.
- * 5. Return normalized response with x_gateway metadata.
- */
-export async function executeChatCompletion(
-  payload: ChatCompletionRequest,
-  simulatePrimaryFailure: boolean = false,
-  clientSignal?: AbortSignal
-): Promise<{
-  response: ProviderChatResponse;
-  actualModel: string;
-  providerUsed: 'groq' | 'gemini-fallback';
-  fallbackTriggered: boolean;
-  fallbackReason: string | null;
-  promptTokens: number;
-  completionTokens: number;
-  costMicroUsd: number;
-  latencyMs: number;
-}> {
+export async function executeChatCompletion(payload: ChatCompletionRequest, simulatePrimaryFailure = false, clientSignal?: AbortSignal) {
   const startTime = Date.now();
   let fallbackTriggered = false;
   let fallbackReason: string | null = null;
   let response: ProviderChatResponse;
 
-  const cbStatus = getCircuitBreakerStatus();
-  const circuitIsOpen = cbStatus.state === 'OPEN' && !simulatePrimaryFailure;
-
-  if (circuitIsOpen) {
-    // Fast fail directly to Fallback without waiting for Primary timeout
+  const slot = tryAcquirePrimary(simulatePrimaryFailure);
+  if (slot === 'OPEN') {
     fallbackTriggered = true;
-    fallbackReason = `Primary provider circuit breaker is OPEN (${cbStatus.failures} consecutive failures). Fast-routed directly to fallback.`;
-
-    try {
-      response = await callFallbackProvider(payload, clientSignal);
-    } catch (fallbackErr: unknown) {
-      throw new UpstreamProviderError(
-        502,
-        'gateway',
-        `Primary circuit breaker OPEN and fallback failed: ${(fallbackErr as Error).message}`
-      );
+    fallbackReason = `Primary provider circuit breaker is ${cb.state} (${cb.failures} consecutive failures). Fast-routed directly to fallback.`;
+    try { response = await callProvider(false, payload, false, clientSignal); }
+    catch (e) {
+      if ((e as UpstreamProviderError).statusCode === 499) throw e;
+      throw new UpstreamProviderError(502, 'gateway', `Primary circuit breaker OPEN and fallback failed: ${(e as Error).message}`);
     }
   } else {
+    const isProbe = slot === 'PROBE';
+    const onOk = () => { cb.failures = 0; cb.state = 'CLOSED'; if (isProbe) cb.halfOpenInFlight = false; };
+    const onFail = () => {
+      cb.failures += 1;
+      if (cb.failures >= 3 || cb.state === 'HALF_OPEN') { cb.state = 'OPEN'; cb.nextAttemptTime = Date.now() + 30_000; }
+      if (isProbe) cb.halfOpenInFlight = false;
+    };
+
     try {
-      response = await callPrimaryProvider(payload, simulatePrimaryFailure, clientSignal);
-      recordPrimarySuccess();
+      response = await callProvider(true, payload, simulatePrimaryFailure, clientSignal);
+      onOk();
     } catch (primaryErr: unknown) {
       const err = primaryErr as UpstreamProviderError;
-
-      // Fail immediately on client disconnect (499) or 400 Bad Request / 422 Unprocessable Entity
       if (err.statusCode === 499 || err.statusCode === 400 || err.statusCode === 422) {
+        if (isProbe) cb.halfOpenInFlight = false;
         throw err;
       }
-
-      let retrySucceeded = false;
+      let retryOk = false;
       if (err.isTransient) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
         try {
-          response = await callPrimaryProvider(
-            payload,
-            simulateFailureAfterRetry(simulatePrimaryFailure),
-            clientSignal
-          );
-          retrySucceeded = true;
-          recordPrimarySuccess();
+          await sleepWithAbort(250, clientSignal);
+          response = await callProvider(true, payload, simulatePrimaryFailure, clientSignal);
+          retryOk = true;
+          onOk();
         } catch (retryErr: unknown) {
-          if ((retryErr as UpstreamProviderError).statusCode === 499) {
-            throw retryErr;
+          const rErr = retryErr as UpstreamProviderError;
+          if (rErr.statusCode === 499 || rErr.statusCode === 400 || rErr.statusCode === 422) {
+            if (isProbe) cb.halfOpenInFlight = false;
+            throw rErr;
           }
-          recordPrimaryFailure();
-          fallbackReason = (retryErr as Error).message;
+          onFail();
+          fallbackReason = rErr.message;
         }
       } else {
+        if (isProbe) cb.halfOpenInFlight = false;
         fallbackReason = err.message;
       }
 
-      if (!retrySucceeded) {
+      if (!retryOk) {
         fallbackTriggered = true;
         fallbackReason = fallbackReason || err.message;
-
-        try {
-          response = await callFallbackProvider(payload, clientSignal);
-        } catch (fallbackErr: unknown) {
-          if ((fallbackErr as UpstreamProviderError).statusCode === 499) {
-            throw fallbackErr;
-          }
-          // Both primary and fallback failed -> release reservation and throw 502
-          throw new UpstreamProviderError(
-            502,
-            'gateway',
-            `All LLM providers failed. Primary: ${fallbackReason}. Fallback: ${(fallbackErr as Error).message}`
-          );
+        try { response = await callProvider(false, payload, false, clientSignal); }
+        catch (fallbackErr: unknown) {
+          if ((fallbackErr as UpstreamProviderError).statusCode === 499) throw fallbackErr;
+          throw new UpstreamProviderError(502, 'gateway', `All LLM providers failed. Primary: ${fallbackReason}. Fallback: ${(fallbackErr as Error).message}`);
         }
       }
     }
@@ -453,34 +174,10 @@ export async function executeChatCompletion(
 
   const latencyMs = Date.now() - startTime;
   const actualModel = response!.model;
-  const providerUsed: 'groq' | 'gemini-fallback' = fallbackTriggered
-    ? 'gemini-fallback'
-    : 'groq';
-
-  const promptTokens = response!.usage?.prompt_tokens ?? 0;
-  const completionTokens = response!.usage?.completion_tokens ?? 0;
+  const providerUsed: 'groq' | 'gemini-fallback' = fallbackTriggered ? 'gemini-fallback' : 'groq';
+  const promptTokens = Math.max(0, Math.trunc(response!.usage?.prompt_tokens ?? 0));
+  const completionTokens = Math.max(0, Math.trunc(response!.usage?.completion_tokens ?? 0));
   const costMicroUsd = calculateActualCostMicroUsd(actualModel, promptTokens, completionTokens);
-
-  response!.x_gateway = {
-    provider_used: providerUsed,
-    fallback_triggered: fallbackTriggered,
-    cost_micro_usd: costMicroUsd,
-    latency_ms: latencyMs,
-  };
-
-  return {
-    response: response!,
-    actualModel,
-    providerUsed,
-    fallbackTriggered,
-    fallbackReason,
-    promptTokens,
-    completionTokens,
-    costMicroUsd,
-    latencyMs,
-  };
-}
-
-function simulateFailureAfterRetry(simulate: boolean): boolean {
-  return simulate;
+  response!.x_gateway = { provider_used: providerUsed, fallback_triggered: fallbackTriggered, cost_micro_usd: costMicroUsd, latency_ms: latencyMs };
+  return { response: response!, actualModel, providerUsed, fallbackTriggered, fallbackReason, promptTokens, completionTokens, costMicroUsd, latencyMs };
 }

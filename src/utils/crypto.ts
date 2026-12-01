@@ -1,9 +1,14 @@
 import crypto from 'node:crypto';
 
-/**
- * Computes the SHA-256 hex digest of a virtual API key.
- * Used to store and query hashed keys in the database.
- */
+const cache = new Map<string, string>();
+
 export function hashKey(rawKey: string): string {
-  return crypto.createHash('sha256').update(rawKey.trim()).digest('hex');
+  const n = rawKey.length;
+  const k = n > 0 && rawKey.charCodeAt(0) > 32 && rawKey.charCodeAt(0) < 127 && rawKey.charCodeAt(n - 1) > 32 && rawKey.charCodeAt(n - 1) < 127 ? rawKey : rawKey.trim();
+  let digest = cache.get(k);
+  if (digest !== undefined) return digest;
+  digest = crypto.createHash('sha256').update(k).digest('hex');
+  if (cache.size >= 4096) cache.delete(cache.keys().next().value!);
+  cache.set(k, digest);
+  return digest;
 }
